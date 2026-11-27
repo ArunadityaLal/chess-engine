@@ -70,6 +70,18 @@ summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--muted
 details .grid { margin-top: 10px; }
 .hint { font-size: 11px; line-height: 1.35; color: var(--muted); }
 .wide { grid-column: 1 / -1; }
+.coach-tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.coach-tabs button { padding: 7px 4px; }
+.coach-tabs button.active { background: var(--text); color: var(--bg); border-color: var(--text); }
+.coach-view { display: none; }
+.coach-view.active { display: flex; flex-direction: column; gap: 8px; }
+.coach-message { border-left: 3px solid var(--accent); background: var(--bg); padding: 8px 10px; min-height: 42px; }
+.coach-message.bad { border-left-color: var(--danger); }
+.lesson { border: 1px solid var(--line); border-radius: 6px; padding: 10px; background: var(--bg); }
+.lesson h3 { margin: 0 0 4px; font-size: 15px; }
+.lesson p { margin: 4px 0; color: var(--muted); }
+.reportFrame { width: 100%; height: 430px; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+.reportEmpty { color: var(--muted); font-size: 12px; }
 </style>
 </head>
 <body>
@@ -80,6 +92,12 @@ details .grid { margin-top: 10px; }
     <div class="player"><span class="who"><span class="name" id="botName">You</span><span class="cap" id="botCap"></span></span><span class="clock" id="botClock">5:00</span></div>
   </div>
   <div class="panel">
+    <div class="coach-tabs">
+      <button class="active" data-view="play">Play</button>
+      <button data-view="learn">Learn</button>
+      <button data-view="report">Analysis</button>
+    </div>
+    <section class="coach-view active" id="view-play">
     <h2>New game</h2>
     <div class="grid">
       <label>Your colour
@@ -102,10 +120,12 @@ details .grid { margin-top: 10px; }
     <div class="buttons">
       <button class="primary" id="newBtn">Start game</button>
       <button id="resignBtn" disabled>Resign</button>
+      <button id="coachHintBtn" disabled>Hint</button>
       <button id="analyzeBtn" disabled>Analyse</button>
     </div>
     <div class="status" id="status">Choose settings and start a game.</div>
     <div class="note" id="note">Premoves: make moves while the engine thinks. Right-click cancels them.</div>
+    <div class="coach-message" id="coachMessage">Live coaching starts when the game begins.</div>
     <h2>During the game</h2>
     <div class="grid">
       <label>Promote to
@@ -115,6 +135,24 @@ details .grid { margin-top: 10px; }
     </div>
     <div class="thought" id="thought"></div>
     <div class="moves" id="moves"></div>
+    </section>
+    <section class="coach-view" id="view-learn">
+      <h2>Coach training</h2>
+      <label>Lesson
+        <select id="lessonSelect"></select>
+      </label>
+      <div class="lesson" id="lessonCard"></div>
+      <div class="buttons">
+        <button class="primary" id="loadLessonBtn">Load lesson</button>
+        <button id="revealLessonBtn" disabled>Reveal engine move</button>
+      </div>
+      <div class="coach-message" id="lessonAnswer">Choose a lesson to study a pattern.</div>
+    </section>
+    <section class="coach-view" id="view-report">
+      <h2>Post-game analysis</h2>
+      <div class="reportEmpty" id="reportEmpty">Finish a game and click Analyse.</div>
+      <iframe class="reportFrame" id="coachReport" title="Coach post-game report" hidden></iframe>
+    </section>
   </div>
 </main>
 <script src="chess.min.js"></script>
@@ -132,6 +170,7 @@ let gameOn = false, engineBusy = false, gameToken = 0, result = "*", ending = ""
 let fileName = "", startDate = "", settings = {};
 let drag = null;
 let audioContext = null, audioMaster = null, audioCompressor = null;
+let lastEngineReply = null;
 
 function unlockAudio() {
   if (!$("sound").checked) return;
@@ -443,6 +482,7 @@ function setControls() {
   for (const id of ["color", "tc", "style", "eval", "variety", "contempt", "newBtn"]) $(id).disabled = gameOn;
   for (const el of $("advGrid").querySelectorAll("input, select")) el.disabled = gameOn;
   $("resignBtn").disabled = !gameOn;
+  $("coachHintBtn").disabled = !gameOn || chess.turn() !== you;
   $("analyzeBtn").disabled = gameOn || !fileName;
 }
 
@@ -455,11 +495,15 @@ function playUserMove(move, zeroTime) {
   lastMove = { from: move.from, to: move.to };
   save();
   if (checkEnd()) return;
+  const after = chess.history({ verbose: true }).map(uci);
+  const before = after.slice(0, -1);
+  coachFeedback(before, after, uci(move));
   engineMove();
 }
 
 async function engineMove() {
   engineBusy = true;
+  setControls();
   const token = gameToken;
   $("status").textContent = "Engine is thinking...";
   startClock(engineColor);
@@ -478,6 +522,7 @@ async function engineMove() {
   stopClock(engineColor);
   clocks[engineColor] += inc;
   engineBusy = false;
+  lastEngineReply = reply;
   const m = reply.move;
   const played = chess.move({ from: m.slice(0, 2), to: m.slice(2, 4), promotion: m[4] });
   playMoveSound(played);
@@ -496,11 +541,13 @@ async function engineMove() {
     premoves = [];
   }
   startClock(you);
+  setControls();
   $("status").textContent = "Your move.";
   render();
 }
 
 function showThought(reply) {
+  lastEngineReply = reply;
   if (!$("showThought").checked || !reply.score) { $("thought").textContent = ""; return; }
   const s = reply.score, sign = engineColor === "w" ? 1 : -1;
   const text = s.kind === "mate" ? `mate in ${Math.abs(s.value)} for ${s.value * sign > 0 ? "White" : "Black"}`
@@ -562,12 +609,76 @@ async function save() {
   catch (e) { $("note").textContent = "Couldn't save the game: " + e.message; }
 }
 
+async function coachHint() {
+  if (!gameOn) return;
+  $("coachHintBtn").disabled = true;
+  $("coachMessage").textContent = "The coach is calculating...";
+  try {
+    const r = await api("/api/coach/hint", { moves: chess.history({ verbose: true }).map(uci), time: 350 });
+    $("coachMessage").classList.remove("bad");
+    $("coachMessage").textContent = r.best ? `Candidate: ${r.best}. Main line: ${r.line.join(" ")}.` : "No hint is available in this position.";
+  } catch (e) {
+    $("coachMessage").textContent = "Hint failed: " + e.message;
+  }
+  setControls();
+}
+
+async function coachFeedback(before, moves, played) {
+  try {
+    const r = await api("/api/coach/feedback", { before, moves, played, time: 300 });
+    $("coachMessage").classList.toggle("bad", ["Blunder", "Mistake", "Inaccuracy"].includes(r.verdict));
+    $("coachMessage").textContent = r.verdict + (r.comment ? `: ${r.comment}` : ".");
+  } catch (e) {
+    $("coachMessage").textContent = "Move feedback unavailable: " + e.message;
+  }
+}
+
+let lessons = [], activeLesson = null;
+
+function renderLesson() {
+  const lesson = lessons[+$("lessonSelect").value];
+  if (!lesson) return;
+  activeLesson = lesson;
+  $("lessonCard").innerHTML = `<h3>${lesson.title}</h3><p><b>${lesson.level}</b> · ${lesson.category}</p><p>${lesson.prompt}</p>`;
+  $("lessonAnswer").textContent = "Load the position, look for the best plan, then reveal the engine move.";
+  $("revealLessonBtn").disabled = true;
+}
+
+$("lessonSelect").onchange = renderLesson;
+$("loadLessonBtn").onclick = () => {
+  if (!activeLesson) return;
+  chess = new Chess(activeLesson.fen);
+  gameOn = false; engineBusy = false; premoves = []; selected = null; lastMove = null;
+  result = "*"; ending = "lesson"; fileName = "";
+  $("topName").textContent = "Study position";
+  $("botName").textContent = "You";
+  $("status").textContent = `${activeLesson.side === "w" ? "White" : "Black"} to move.`;
+  $("revealLessonBtn").disabled = false;
+  setControls();
+  render();
+};
+
+$("revealLessonBtn").onclick = async () => {
+  if (!activeLesson) return;
+  $("revealLessonBtn").disabled = true;
+  $("lessonAnswer").textContent = "The coach is analyzing the lesson...";
+  try {
+    const r = await api("/api/coach/hint", { start: activeLesson.fen, moves: [], time: 500 });
+    $("lessonAnswer").textContent = `Engine move: ${r.best}. ${activeLesson.explanation}${r.line.length ? ` Main line: ${r.line.join(" ")}.` : ""}`;
+  } catch (e) {
+    $("lessonAnswer").textContent = "Couldn't analyze this lesson: " + e.message;
+  }
+};
+
 async function analyze() {
   $("analyzeBtn").disabled = true;
   $("status").textContent = "Analysing with the coach (about a minute)...";
   try {
     const r = await api("/api/analyze", { file: fileName });
-    $("status").textContent = `Report opened: ${r.report}`;
+    $("reportEmpty").hidden = true;
+    $("coachReport").hidden = false;
+    $("coachReport").src = r.url;
+    $("status").textContent = "Coach analysis ready in the Analysis tab.";
   } catch (e) {
     $("status").textContent = "Analysis failed: " + e.message;
   }
@@ -644,6 +755,16 @@ $("board").addEventListener("contextmenu", e => {
 $("newBtn").onclick = () => startGame().catch(e => { $("status").textContent = "Couldn't start: " + e.message; });
 $("resignBtn").onclick = () => finish(you === "w" ? "0-1" : "1-0", "resignation");
 $("analyzeBtn").onclick = analyze;
+$("coachHintBtn").onclick = coachHint;
+
+document.querySelectorAll(".coach-tabs button").forEach(button => {
+  button.onclick = () => {
+    document.querySelectorAll(".coach-tabs button").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll(".coach-view").forEach(v => v.classList.remove("active"));
+    button.classList.add("active");
+    $("view-" + button.dataset.view).classList.add("active");
+  };
+});
 
 // ---------------------------------------------------------------- settings
 
@@ -713,7 +834,10 @@ function loadPrefs() {
 }
 
 $("promo").addEventListener("change", savePrefs);
-$("showThought").addEventListener("change", savePrefs);
+$("showThought").addEventListener("change", () => {
+  savePrefs();
+  showThought(lastEngineReply || { score: null });
+});
 $("sound").addEventListener("change", () => {
   savePrefs();
   if ($("sound").checked) unlockAudio();
@@ -722,6 +846,9 @@ $("sound").addEventListener("change", () => {
 fetch("/api/info").then(r => r.json()).then(info => {
   $("eval").innerHTML = info.evals.map(e => `<option>${e}</option>`).join("");
   renderAdvanced(info.options || []);
+  lessons = info.lessons || [];
+  $("lessonSelect").innerHTML = lessons.map((l, i) => `<option value="${i}">${l.category}: ${l.title}</option>`).join("");
+  renderLesson();
   loadPrefs();
   previewClocks();
 }).catch(() => {});

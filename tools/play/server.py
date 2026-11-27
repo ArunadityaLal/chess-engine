@@ -23,10 +23,33 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path.insert(0, str(ROOT / "tools" / "coach"))
-from coach import Engine  # noqa: E402
+from coach import Engine, win_prob  # noqa: E402
 
 GAMES = ROOT / "games"
 STATIC = {"/": ("index.html", "text/html"), "/chess.min.js": ("chess.min.js", "text/javascript")}
+
+LESSONS = [
+    {"id": "opening-principles", "category": "Opening", "title": "Opening principles", "level": "Beginner",
+     "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+     "side": "w", "prompt": "Develop quickly, control the center, and castle.",
+     "answer": "e2e4", "explanation": "1.e4 takes the center and opens lines for the queen and bishop."},
+    {"id": "italian-trap", "category": "Opening trap", "title": "The Italian Game trap", "level": "Intermediate",
+     "fen": "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 2 3",
+     "side": "w", "prompt": "Attack f7 while developing. Look for a fast mate threat.",
+     "answer": "f1c1", "explanation": "In this position, finish development first; Nc6 threatens d4 and attacks must respect that counterplay."},
+    {"id": "scholars-defense", "category": "Trap defense", "title": "Defend against Scholar's Mate", "level": "Beginner",
+     "fen": "rnbqkbnr/pppp1ppp/8/4p3/2B1P3/8/PPPP1PPP/RNBQK1NR w KQkq - 2 3",
+     "side": "w", "prompt": "If you are Black, stop Qh5 and Bxf7 before attacking. G6 is a reliable square for the king's bishop defense.",
+     "answer": "g8f6", "explanation": "After 1.e4 e5 2.Bc4, 2...Nf6 develops a piece and defends h5/f7's weakness from an active position."},
+    {"id": "fork", "category": "Tactics", "title": "Knight forks", "level": "Intermediate",
+     "fen": "r1bqkb1r/ppp2ppp/2n2n2/3pp3/8/2NP1N2/PPP1PPPP/R1BQKB1R w KQkq - 0 5",
+     "side": "w", "prompt": "Find one move that attacks two valuable targets at once.",
+     "answer": "f3d4", "explanation": "Centralize your knight only when it creates threats. A knight fork is best when it attacks material with no safe reply."},
+    {"id": "pins", "category": "Tactics", "title": "Absolute and relative pins", "level": "Intermediate",
+     "fen": "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQK2R w KQkq - 4 6",
+     "side": "w", "prompt": "Look for a line that prevents a piece from moving without exposing the king.",
+     "answer": "c1g5", "explanation": "Bg5 pins a knight to the queen or king depending on the position. Before pinning, confirm the pinned piece cannot escape."},
+]
 
 
 def eval_choices():
@@ -109,11 +132,65 @@ class Game:
         score, reason = None, ""
         for line in out:
             m = re.search(r" score (cp|mate) (-?\d+)", line)
-            if m and line.startswith("info depth"):
+            if m and line.startswith("info"):
                 score = {"kind": m.group(1), "value": int(m.group(2))}
             if "[think] decision: " in line:
                 reason = line.split("[think] decision: ", 1)[1]
         return {"move": out[-1].split()[1], "score": score, "reason": reason}
+
+    def coach_hint(self, req):
+        start = req.get("start", "startpos")
+        moves = req.get("moves", [])
+        with self.lock:
+            e = self.engine
+            temporary = e is None
+            if temporary:
+                e = Engine(self.path)
+            try:
+                lines = e.analyse(start, moves, int(req.get("time", 350)), multipv=2)
+                if not lines:
+                    return {"best": "", "line": [], "score": None}
+                score, line = lines[0]
+                san = e.san(start, moves, line[:6])
+                return {"best": san[0] if san else "", "line": san, "score": score,
+                        "alternatives": len(lines)}
+            finally:
+                if temporary:
+                    e.quit()
+
+    def coach_feedback(self, req):
+        before_moves = req.get("before", [])
+        after_moves = req.get("moves", [])
+        played = req.get("played", "")
+        with self.lock:
+            before = self.engine.analyse("startpos", before_moves, int(req.get("time", 350)), multipv=2)
+            after = self.engine.analyse("startpos", after_moves, int(req.get("time", 350)), multipv=1)
+            if not before:
+                return {"verdict": "", "best": "", "comment": ""}
+            best_score, best_line = before[0]
+            after_score = -after[0][0] if after else best_score
+            loss = max(0.0, win_prob(best_score) - win_prob(after_score))
+            best_san = self.engine.san("startpos", before_moves, best_line[:1])
+            motifs = self.engine.motifs("startpos", before_moves, played) if played else []
+            if loss >= 0.20:
+                verdict = "Blunder"
+            elif loss >= 0.10:
+                verdict = "Mistake"
+            elif loss >= 0.05:
+                verdict = "Inaccuracy"
+            elif before_line_is_best(best_line, played):
+                verdict = "Best move"
+            else:
+                verdict = "Good move"
+            comment = (f"The engine preferred {best_san[0]}." if best_san else "")
+            if motifs:
+                comment += (" " if comment else "") + motifs[0]
+            return {"verdict": verdict, "loss": round(loss, 3), "best": best_san[0] if best_san else "",
+                    "comment": comment}
+
+
+def before_line_is_best(best_line, played):
+    return bool(best_line and played and played == best_line[0])
 
 
 def safe_name(name):
@@ -138,8 +215,16 @@ def make_handler(game):
             if self.path in STATIC:
                 file, ctype = STATIC[self.path]
                 self.reply(200, (HERE / file).read_bytes(), ctype)
+            elif self.path.startswith("/games/"):
+                name = self.path[len("/games/"):].split("?")[0]
+                path = GAMES / Path(name).name
+                if path.exists() and path.suffix in (".html", ".pgn"):
+                    ctype = "text/html" if path.suffix == ".html" else "application/x-chess-pgn"
+                    self.reply(200, path.read_bytes(), ctype)
+                else:
+                    self.reply(404, {"error": "report not found"})
             elif self.path == "/api/info":
-                self.reply(200, {"evals": eval_choices(), "options": game.options})
+                self.reply(200, {"evals": eval_choices(), "options": game.options, "lessons": LESSONS})
             else:
                 self.reply(404, {"error": "not found"})
 
@@ -151,6 +236,10 @@ def make_handler(game):
                     self.reply(200, {"ok": True})
                 elif self.path == "/api/go":
                     self.reply(200, game.go(req))
+                elif self.path == "/api/coach/hint":
+                    self.reply(200, game.coach_hint(req))
+                elif self.path == "/api/coach/feedback":
+                    self.reply(200, game.coach_feedback(req))
                 elif self.path == "/api/save":
                     GAMES.mkdir(exist_ok=True)
                     path = GAMES / safe_name(req["file"])
@@ -161,8 +250,10 @@ def make_handler(game):
                     out = path.with_name(path.stem + "-analysis")
                     subprocess.run([sys.executable, str(ROOT / "tools" / "coach" / "coach.py"), "analyze",
                                     str(path), "--out", str(out)], check=True, capture_output=True)
-                    subprocess.run(["open", str(out.with_suffix(".html"))])
-                    self.reply(200, {"report": str(out.with_suffix(".html").relative_to(ROOT))})
+                    report = out.with_suffix(".html")
+                    self.reply(200, {"report": str(report.relative_to(ROOT)),
+                                     "url": "/games/" + report.name,
+                                     "pgn": str(out.with_suffix(".pgn").relative_to(ROOT))})
                 else:
                     self.reply(404, {"error": "not found"})
             except Exception as ex:  # report to the page instead of dropping the connection
